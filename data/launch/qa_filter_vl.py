@@ -15,6 +15,7 @@ import re
 import json
 import subprocess
 import base64
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Any
 from dataclasses import dataclass, field
@@ -287,8 +288,63 @@ class MultimodalFilter:
             print(f"❌ Video cropping error: {e}")
             return False
     
-    def extract_key_frames(self, video_path: Path) -> List[Path]:
-        """Extract key frames from video."""
+    @staticmethod
+    def _get_batch_crop_duration(video_path: Path) -> Optional[float]:
+        """Only batch normalized, small video streams to limit encoder memory."""
+        try:
+            cmd = [
+                "ffprobe", "-v", "quiet", "-select_streams", "v:0",
+                "-show_entries", "format=duration,start_time:stream=width,height,start_time,avg_frame_rate,r_frame_rate",
+                "-of", "json", str(video_path),
+            ]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if result.returncode:
+                return None
+            metadata = json.loads(result.stdout)
+            video, = metadata["streams"]
+            container = metadata["format"]
+            width, height = int(video["width"]), int(video["height"])
+            fps = video["avg_frame_rate"]
+            if (
+                not (0 < width <= 640 and 0 < height <= 640 and width * height <= 640 * 480)
+                or fps == "0/0" or fps != video["r_frame_rate"]
+                or float(video["start_time"]) != 0 or float(container["start_time"]) != 0
+            ):
+                return None
+            return float(container["duration"])
+        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+            return None
+
+    @staticmethod
+    def _extract_jpeg_batch(video_path: Path, frames: List[Tuple[str, Path]]) -> bool:
+        """Stage a small batch so failed or incomplete output is never reused."""
+        try:
+            with TemporaryDirectory(dir=frames[0][1].parent) as staging_dir:
+                staged_paths = [Path(staging_dir) / path.name for _, path in frames]
+                inputs = "".join(f"[in{i}]" for i in range(len(frames)))
+                filters = [f"[0:v:0]split={len(frames)}{inputs}"]
+                for i, (timestamp, _) in enumerate(frames):
+                    filters.append(f"[in{i}]trim=start={timestamp}[out{i}]")
+
+                cmd = [
+                    "ffmpeg", "-y", "-filter_complex_threads", "1",
+                    "-i", str(video_path), "-filter_complex", ";".join(filters),
+                ]
+                for i, path in enumerate(staged_paths):
+                    cmd.extend(["-map", f"[out{i}]", "-frames:v", "1", "-q:v", "2", "-update", "1", str(path)])
+
+                result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                if result.returncode or not all(path.is_file() and path.stat().st_size for path in staged_paths):
+                    return False
+
+                for staged, (_, destination) in zip(staged_paths, frames):
+                    staged.replace(destination)
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def extract_key_frames(self, video_path: Path, *, batch_cropped_frames: bool = False) -> List[Path]:
+        """Extract key frames; only the QA pipeline's own CFR crops opt into batching."""
         try:
             if not video_path.exists():
                 return []
@@ -296,35 +352,44 @@ class MultimodalFilter:
             frames_dir = video_path.parent / f"{video_path.stem}_frames"
             frames_dir.mkdir(exist_ok=True)
             
-            # Get video duration
-            duration_cmd = [
-                "ffprobe", "-v", "quiet", "-show_entries", "format=duration", 
-                "-of", "csv=p=0", str(video_path)
-            ]
-            result = subprocess.run(duration_cmd, capture_output=True, text=True)
-            
-            try:
-                duration = float(result.stdout.strip()) if result.returncode == 0 else 10.0
-            except ValueError:
-                duration = 10.0
-            
-            num_frames = max(1, int(duration * self.config.target_fps))
-            
-            frame_paths = []
-            for i in range(num_frames):
-                timestamp = i * duration / max(num_frames - 1, 1) if num_frames > 1 else duration / 2
-                frame_path = frames_dir / f"frame_{i:02d}.jpg"
-                
-                extract_cmd = [
-                    "ffmpeg", "-y", "-ss", f"{timestamp:.2f}", "-i", str(video_path),
-                    "-vframes", "1", "-q:v", "2", str(frame_path)
+            duration = self._get_batch_crop_duration(video_path) if batch_cropped_frames else None
+            use_batching = duration is not None
+            if duration is None:
+                duration_cmd = [
+                    "ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+                    "-of", "csv=p=0", str(video_path)
                 ]
-                
-                result = subprocess.run(extract_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                
-                if result.returncode == 0 and frame_path.exists():
-                    frame_paths.append(frame_path)
-            
+                result = subprocess.run(duration_cmd, capture_output=True, text=True)
+                try:
+                    duration = float(result.stdout.strip()) if result.returncode == 0 else 10.0
+                except ValueError:
+                    duration = 10.0
+
+            num_frames = max(1, int(duration * self.config.target_fps))
+            frame_paths = []
+            index = 0
+            while index < num_frames:
+                # The final seek can be at or past EOF. Keep it on the original path.
+                stop = min(index + 8, num_frames - 1) if use_batching and index < num_frames - 1 else index + 1
+                frames = []
+                for i in range(index, stop):
+                    timestamp = i * duration / (num_frames - 1) if num_frames > 1 else duration / 2
+                    frames.append((f"{timestamp:.2f}", frames_dir / f"frame_{i:02d}.jpg"))
+
+                if len(frames) > 1 and self._extract_jpeg_batch(video_path, frames):
+                    frame_paths.extend(path for _, path in frames)
+                else:
+                    for timestamp, frame_path in frames:
+                        extract_cmd = [
+                            "ffmpeg", "-y", "-ss", timestamp, "-i", str(video_path),
+                            "-vframes", "1", "-q:v", "2", str(frame_path)
+                        ]
+                        result = subprocess.run(extract_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        if result.returncode == 0 and frame_path.exists():
+                            frame_paths.append(frame_path)
+
+                index = stop
+
             return frame_paths
             
         except Exception as e:
@@ -367,7 +432,9 @@ Output format
 Print only the number (e.g., 0.35). No extra text, quotes, or symbols.
 """
     
-    def evaluate_with_vlm(self, video_path: Path, question: str, answer: str) -> Tuple[Optional[float], Optional[str]]:
+    def evaluate_with_vlm(
+        self, video_path: Path, question: str, answer: str, *, batch_cropped_frames: bool = False
+    ) -> Tuple[Optional[float], Optional[str]]:
         """Evaluate video segment quality with VLM."""
         if not self.vlm_client:
             return None, "VLM client not initialized"
@@ -377,7 +444,10 @@ Print only the number (e.g., 0.35). No extra text, quotes, or symbols.
         for attempt in range(self.config.max_retries):
             try:
                 # Extract key frames
-                frame_paths = self.extract_key_frames(video_path)
+                if batch_cropped_frames:
+                    frame_paths = self.extract_key_frames(video_path, batch_cropped_frames=True)
+                else:
+                    frame_paths = self.extract_key_frames(video_path)
                 if not frame_paths:
                     return None, f"Cannot extract video frames: {video_path}"
                 
@@ -515,8 +585,9 @@ Print only the number (e.g., 0.35). No extra text, quotes, or symbols.
             # VLM evaluation
             score, response = self.evaluate_with_vlm(
                 crop_path, 
-                qa_item.question, 
-                qa_item.answer
+                qa_item.question,
+                qa_item.answer,
+                batch_cropped_frames=True,
             )
             
             result.vlm_score = score
