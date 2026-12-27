@@ -78,11 +78,11 @@ def main():
     output_dict = {}
 
     with ProcessPoolExecutor(max_workers=32) as executor:
-        futures = [executor.submit(get_video_length, input_file) for input_file in input_files]
-        for idx, future in tqdm(enumerate(as_completed(futures)), total=len(futures), desc="Getting video lengths"):
+        futures = {executor.submit(get_video_length, input_file): input_file for input_file in input_files}
+        for future in tqdm(as_completed(futures), total=len(futures), desc="Getting video lengths"):
             video_length = future.result()
             if video_length > 0:
-                output_dict[input_files[idx]] = video_length
+                output_dict[futures[future]] = video_length
 
     task_list = []
     for input_file, video_length in output_dict.items():
@@ -93,13 +93,13 @@ def main():
 
     output_scenes = collections.defaultdict(list)
     with ProcessPoolExecutor(max_workers=32) as executor:
-        futures = [
-            executor.submit(detect_scenes, input_file, start_time, end_time)
+        futures = {
+            executor.submit(detect_scenes, input_file, start_time, end_time): input_file
             for input_file, start_time, end_time in task_list
-        ]
-        for idx, future in tqdm(enumerate(as_completed(futures)), total=len(futures), desc="Detecting scenes"):
+        }
+        for future in tqdm(as_completed(futures), total=len(futures), desc="Detecting scenes"):
             scenes = future.result()
-            video_name = task_list[idx][0]
+            video_name = futures[future]
             output_scenes[video_name].extend(scenes)
 
     write_scenes(output_scenes, args.output_path)
