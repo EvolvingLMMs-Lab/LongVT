@@ -3,7 +3,6 @@ from io import BytesIO
 
 from decord import VideoReader
 from PIL import Image
-from qwen_vl_utils import fetch_video
 from scenedetect import ContentDetector, detect
 
 MAX_PIXELS = 360 * 420
@@ -29,6 +28,8 @@ def get_video_length(video_path: str) -> float:
 
 
 def process_video(video_path: str, fps: int, start_time: float = 0, end_time: float = None):
+    from qwen_vl_utils import fetch_video
+
     video_dict = {
         "type": "video",
         "video": f"file://{video_path}",
